@@ -5,8 +5,11 @@ import uuid
 from PIL import Image
 
 from recognition import recognize_clothing
+
 from database import (
     create_table,
+    register_user,
+    authenticate_user,
     add_clothing,
     get_clothes,
     delete_clothing,
@@ -17,20 +20,31 @@ from database import (
 
 st.set_page_config(
     page_title="AI Wardrobe",
-    page_icon="👕",
+    page_icon="👗",
     layout="wide"
 )
+
+# ---------------- DATABASE ----------------
+
+create_table()
+
+FOLDER = "clothes"
+os.makedirs(FOLDER, exist_ok=True)
 
 # ---------------- DESIGN ----------------
 
 st.markdown("""
 <style>
 .stApp {
-    background: linear-gradient(135deg, #f5eaff, #e9f3ff, #fff0f5);
+    background: linear-gradient(
+        135deg, #f5eaff, #e9f3ff, #fff0f5
+    );
 }
 
 [data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #d9c7ff, #c9e5ff);
+    background: linear-gradient(
+        180deg, #d9c7ff, #c9e5ff
+    );
 }
 
 h1, h2, h3 {
@@ -58,54 +72,64 @@ h1, h2, h3 {
 </style>
 """, unsafe_allow_html=True)
 
-# ---------------- DATABASE ----------------
-
-FOLDER = "clothes"
-os.makedirs(FOLDER, exist_ok=True)
-
-create_table()
+# ---------------- CATEGORIES ----------------
 
 CATEGORIES = [
-    "T-shirt",
-    "Shirt",
-    "Sweater",
-    "Hoodie",
-    "Jacket",
-    "Denim Jacket",
-    "Jeans",
-    "Trousers",
-    "Shorts",
-    "Skirt",
-    "Shoes",
-    "Sneakers",
-    "Boots",
-    "Dress",
-    "Other"
+    "T-shirt", "Shirt", "Sweater", "Hoodie",
+    "Jacket", "Denim Jacket", "Jeans",
+    "Trousers", "Shorts", "Skirt",
+    "Shoes", "Sneakers", "Boots",
+    "Dress", "Other"
 ]
 
-# ---------------- HELPER FUNCTIONS ----------------
+# ---------------- SESSION ----------------
+
+if "user" not in st.session_state:
+    st.session_state.user = None
+
+
+# ---------------- IMAGE HELPER ----------------
+
+def image_path(filename, user_id):
+    # New images are stored in separate user folders.
+    personal_path = os.path.join(
+        FOLDER, str(user_id), filename
+    )
+
+    # Old images are kept in the original clothes folder.
+    old_path = os.path.join(FOLDER, filename)
+
+    if os.path.exists(personal_path):
+        return personal_path
+
+    if os.path.exists(old_path):
+        return old_path
+
+    return None
+
+
+# ---------------- COLOUR MATCHING ----------------
 
 def colour_score(colour1, colour2):
+
     c1 = str(colour1).lower()
     c2 = str(colour2).lower()
 
-    neutral_colours = [
+    neutral = [
         "black", "white", "grey", "gray",
         "beige", "cream", "brown", "navy"
     ]
 
-    # Same colour
     if c1 == c2:
         return 3
 
-    # Neutral colours are usually easy to combine.
-    if any(colour in c1 for colour in neutral_colours):
+    if any(c in c1 for c in neutral):
         return 2
 
-    if any(colour in c2 for colour in neutral_colours):
+    if any(c in c2 for c in neutral):
         return 2
 
-    matching_colours = {
+    matches = {
         "blue": ["white", "beige", "grey", "gray", "black", "cream"],
         "red": ["black", "white", "blue", "grey", "gray"],
         "green": ["beige", "white", "black", "brown"],
@@ -116,49 +140,53 @@ def colour_score(colour1, colour2):
         "brown": ["cream", "white", "beige", "blue"]
     }
 
-    for colour, matches in matching_colours.items():
-        if colour in c1 and any(x in c2 for x in matches):
+    for colour, values in matches.items():
+
+        if colour in c1 and any(x in c2 for x in values):
             return 3
 
-        if colour in c2 and any(x in c1 for x in matches):
+        if colour in c2 and any(x in c1 for x in values):
             return 3
 
     return 0
 
 
+# ---------------- STYLE MATCHING ----------------
+
 def style_score(style1, style2):
+
     s1 = str(style1).lower()
     s2 = str(style2).lower()
-
-    if not s1 or not s2:
-        return 1
 
     if s1 == s2:
         return 3
 
-    style_groups = [
+    groups = [
         ["casual", "streetwear", "sporty"],
         ["formal", "office", "business"],
         ["elegant", "party", "festive"],
         ["traditional", "ethnic"]
     ]
 
-    for group in style_groups:
-        if any(word in s1 for word in group):
-            if any(word in s2 for word in group):
+    for group in groups:
+
+        if any(x in s1 for x in group):
+            if any(x in s2 for x in group):
                 return 2
 
     return 1
 
 
 def outfit_score(top, bottom):
-    colour_points = colour_score(top[3], bottom[3])
-    style_points = style_score(top[4], bottom[4])
 
-    return colour_points + style_points
+    return (
+        colour_score(top[3], bottom[3])
+        + style_score(top[4], bottom[4])
+    )
 
 
 def best_matching_item(base_item, candidates):
+
     if not candidates:
         return None
 
@@ -171,30 +199,174 @@ def best_matching_item(base_item, candidates):
         reverse=True
     )
 
-    best_item = ranked[0]
+    best = ranked[0]
 
-    # Do not add an item if it has a very poor match.
     score = (
-        colour_score(base_item[3], best_item[3])
-        + style_score(base_item[4], best_item[4])
+        colour_score(base_item[3], best[3])
+        + style_score(base_item[4], best[4])
     )
 
-    if score < 2:
-        return None
-
-    return best_item
+    return best if score >= 2 else None
 
 
-# ---------------- MAIN TITLE ----------------
+# ==================================================
+# LOGIN AND REGISTRATION
+# ==================================================
 
-st.title("👕 AI Wardrobe")
-st.write("### Your Personal AI Clothing Assistant")
-st.write(
-    "Organise your clothes, correct clothing details "
-    "and discover outfit combinations."
-)
+if st.session_state.user is None:
 
-# ---------------- NAVIGATION ----------------
+    st.markdown(
+        "<h1 style='text-align:center;'>👗 AI Wardrobe</h1>",
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        "<p style='text-align:center;'>"
+        "Your Personal AI Fashion Stylist"
+        "</p>",
+        unsafe_allow_html=True
+    )
+
+    st.write("")
+
+    left, center, right = st.columns([1, 1.5, 1])
+
+    with center:
+
+        login_tab, register_tab = st.tabs(
+            ["🔐 Login", "✨ Create Account"]
+        )
+
+        with login_tab:
+
+            st.subheader("Welcome Back!")
+
+            with st.form("login_form"):
+
+                email = st.text_input("Email address")
+
+                password = st.text_input(
+                    "Password",
+                    type="password"
+                )
+
+                login_button = st.form_submit_button(
+                    "Login",
+                    use_container_width=True
+                )
+
+                if login_button:
+
+                    if not email or not password:
+                        st.warning("Enter your email and password.")
+
+                    else:
+
+                        user = authenticate_user(email, password)
+
+                        if user:
+
+                            st.session_state.user = user
+
+                            st.success("Login successful!")
+
+                            st.rerun()
+
+                        else:
+                            st.error("Incorrect email or password.")
+
+        with register_tab:
+
+            st.subheader("Create Your Account")
+
+            with st.form("register_form"):
+
+                username = st.text_input("Your name")
+
+                email = st.text_input("Email address")
+
+                password = st.text_input(
+                    "Create password",
+                    type="password"
+                )
+
+                confirm_password = st.text_input(
+                    "Confirm password",
+                    type="password"
+                )
+
+                register_button = st.form_submit_button(
+                    "Create Account",
+                    use_container_width=True
+                )
+
+                if register_button:
+
+                    if not username.strip() or not email.strip():
+                        st.warning("Please enter your name and email.")
+
+                    elif "@" not in email or "." not in email:
+                        st.warning("Please enter a valid email.")
+
+                    elif len(password) < 8:
+                        st.warning(
+                            "Password must contain at least 8 characters."
+                        )
+
+                    elif password != confirm_password:
+                        st.error("Passwords do not match.")
+
+                    else:
+
+                        success, message, user_id = register_user(
+                            username,
+                            email,
+                            password
+                        )
+
+                        if success:
+
+                            st.success(message)
+
+                            st.session_state.user = {
+                                "id": user_id,
+                                "username": username.strip()
+                            }
+
+                            os.makedirs(
+                                os.path.join(FOLDER, str(user_id)),
+                                exist_ok=True
+                            )
+
+                            st.rerun()
+
+                        else:
+                            st.error(message)
+
+    st.stop()
+
+
+# ==================================================
+# LOGGED-IN USER
+# ==================================================
+
+user = st.session_state.user
+
+user_id = user["id"]
+
+username = user["username"]
+
+USER_FOLDER = os.path.join(FOLDER, str(user_id))
+
+os.makedirs(USER_FOLDER, exist_ok=True)
+
+# ---------------- SIDEBAR ----------------
+
+st.sidebar.title("👗 AI Wardrobe")
+
+st.sidebar.success(f"Welcome, {username}!")
+
+st.sidebar.caption("Your personal wardrobe")
 
 page = st.sidebar.radio(
     "🌸 Navigation",
@@ -207,44 +379,64 @@ page = st.sidebar.radio(
     ]
 )
 
-# ---------------- HOME ----------------
+if st.sidebar.button("🚪 Logout", use_container_width=True):
+
+    st.session_state.user = None
+
+    st.rerun()
+
+
+# ---------------- MAIN TITLE ----------------
+
+st.title("👕 AI Wardrobe")
+
+st.write("### Your Personal AI Clothing Assistant")
+
+st.caption(f"Logged in as {username}")
+
+
+# ==================================================
+# HOME
+# ==================================================
 
 if page == "Home":
 
-    st.header("Welcome to Your AI Wardrobe! ✨")
+    st.header(f"Welcome, {username}! ✨")
 
-    clothes = get_clothes()
-
-    st.write(
-        "Your personal place to organise clothes "
-        "and discover outfit ideas."
-    )
+    clothes = get_clothes(user_id)
 
     col1, col2 = st.columns(2)
 
-    with col1:
-        st.metric("Total Clothing Items", len(clothes))
+    col1.metric(
+        "My Clothing Items",
+        len(clothes)
+    )
 
-    with col2:
-        st.metric(
-            "Clothing Categories",
-            len(set(item[2] for item in clothes))
-        )
+    col2.metric(
+        "Clothing Categories",
+        len(set(item[2] for item in clothes))
+    )
 
-    st.subheader("What can you do?")
+    st.subheader("Your Personal Fashion Assistant")
 
-    st.info("📸 Add pictures of your clothes.")
+    st.info("📸 Upload and recognize your clothes.")
 
-    st.info("👔 View and manage your wardrobe.")
+    st.info("👔 Organize your personal wardrobe.")
 
     st.info("✏️ Correct clothing names and categories.")
 
-    st.info("✨ Get outfit suggestions using colour and style matching.")
+    st.info("✨ Discover matching outfit combinations.")
 
-    st.info("🔍 Search for clothes in your collection.")
+    st.info("🔍 Search your clothing collection.")
+
+    st.success(
+        "Your wardrobe is private to your account."
+    )
 
 
-# ---------------- ADD CLOTHES ----------------
+# ==================================================
+# ADD CLOTHES
+# ==================================================
 
 elif page == "Add Clothes":
 
@@ -259,6 +451,7 @@ elif page == "Add Clothes":
     if st.button("Recognize and Save"):
 
         if not files:
+
             st.warning("Please upload some pictures first.")
 
         else:
@@ -266,21 +459,36 @@ elif page == "Add Clothes":
             for file in files:
 
                 try:
+
                     image = Image.open(file).convert("RGB")
 
                     with st.spinner("AI is recognizing your clothes..."):
+
                         result = recognize_clothing(image)
 
-                    category = str(result.get("Category", "Other"))
-                    colour = str(result.get("Colour", "Unknown"))
-                    style = str(result.get("Style", "Unknown"))
+                    category = str(
+                        result.get("Category", "Other")
+                    )
+
+                    colour = str(
+                        result.get("Colour", "Unknown")
+                    )
+
+                    style = str(
+                        result.get("Style", "Unknown")
+                    )
 
                     filename = str(uuid.uuid4()) + ".jpg"
-                    path = os.path.join(FOLDER, filename)
+
+                    path = os.path.join(
+                        USER_FOLDER,
+                        filename
+                    )
 
                     image.save(path, format="JPEG")
 
                     add_clothing(
+                        user_id,
                         filename,
                         category,
                         colour,
@@ -290,26 +498,33 @@ elif page == "Add Clothes":
                     st.image(image, width=200)
 
                     st.write("Category:", category)
+
                     st.write("Colour:", colour)
+
                     st.write("Style:", style)
 
                     st.success("Clothing saved successfully!")
 
                 except Exception as error:
-                    st.error(f"Could not process this image: {error}")
+
+                    st.error(
+                        f"Could not process this image: {error}"
+                    )
 
 
-# ---------------- MY WARDROBE ----------------
+# ==================================================
+# MY WARDROBE
+# ==================================================
 
 elif page == "My Wardrobe":
 
     st.header("👔 My Clothing Collection")
 
-    clothes = get_clothes()
+    clothes = get_clothes(user_id)
 
     if not clothes:
 
-        st.info("Your wardrobe is empty. Add some clothes first.")
+        st.info("Your wardrobe is empty. Add clothes first.")
 
     else:
 
@@ -321,17 +536,19 @@ elif page == "My Wardrobe":
 
             clothing_id, filename, category, colour, style, clothing_name = item
 
-            path = os.path.join(FOLDER, filename)
+            path = image_path(filename, user_id)
 
             with cols[i % 3]:
 
-                if os.path.exists(path):
+                if path:
                     st.image(path, use_container_width=True)
 
-                st.subheader(clothing_name)
+                st.subheader(clothing_name or category)
 
                 st.write("Category:", category)
+
                 st.write("Colour:", colour)
+
                 st.write("Style:", style)
 
                 with st.expander("✏️ Edit Clothing"):
@@ -339,7 +556,7 @@ elif page == "My Wardrobe":
                     new_name = st.text_input(
                         "Clothing name",
                         value=clothing_name or category,
-                        key=f"name_{clothing_id}"
+                        key=f"name_{user_id}_{clothing_id}"
                     )
 
                     current_category = (
@@ -350,54 +567,75 @@ elif page == "My Wardrobe":
                         "Correct category",
                         CATEGORIES,
                         index=CATEGORIES.index(current_category),
-                        key=f"category_{clothing_id}"
+                        key=f"category_{user_id}_{clothing_id}"
                     )
 
                     if st.button(
                         "Save Changes",
-                        key=f"save_{clothing_id}"
+                        key=f"save_{user_id}_{clothing_id}"
                     ):
 
                         if new_name.strip():
 
-                            update_clothing(
+                            success = update_clothing(
+                                user_id,
                                 clothing_id,
                                 new_name.strip(),
                                 new_category
                             )
 
-                            st.success("Clothing updated!")
-                            st.rerun()
+                            if success:
+                                st.success("Clothing updated!")
+                                st.rerun()
+                            else:
+                                st.error("Could not update clothing.")
 
                         else:
-                            st.warning("Please enter a clothing name.")
+
+                            st.warning("Enter a clothing name.")
 
                 if st.button(
                     "🗑️ Delete",
-                    key=f"delete_{clothing_id}"
+                    key=f"delete_{user_id}_{clothing_id}"
                 ):
 
-                    if os.path.exists(path):
-                        os.remove(path)
+                    deleted = delete_clothing(
+                        user_id,
+                        clothing_id
+                    )
 
-                    delete_clothing(clothing_id)
+                    if deleted:
 
-                    st.success("Clothing deleted!")
-                    st.rerun()
+                        # Only delete files in this user's folder.
+                        personal_path = os.path.join(
+                            USER_FOLDER,
+                            filename
+                        )
+
+                        if os.path.exists(personal_path):
+                            os.remove(personal_path)
+
+                        st.success("Clothing deleted!")
+
+                        st.rerun()
+
+                    else:
+                        st.error("Could not delete clothing.")
 
 
-# ---------------- AI OUTFIT SUGGESTIONS ----------------
+# ==================================================
+# AI OUTFIT SUGGESTIONS
+# ==================================================
 
 elif page == "AI Outfit Suggestions":
 
     st.header("✨ AI Outfit Stylist")
 
     st.write(
-        "Discover outfit combinations using your clothing "
-        "colours and style information."
+        "Discover outfit combinations using your own clothes."
     )
 
-    clothes = get_clothes()
+    clothes = get_clothes(user_id)
 
     tops = [
         item for item in clothes
@@ -426,8 +664,8 @@ elif page == "AI Outfit Suggestions":
     if not tops or not bottoms:
 
         st.warning(
-            "Please add at least one top and one bottom "
-            "to get outfit suggestions."
+            "Add at least one top and one bottom "
+            "to receive outfit suggestions."
         )
 
     else:
@@ -451,14 +689,14 @@ elif page == "AI Outfit Suggestions":
 
                 score = outfit_score(top, bottom)
 
-                # Give a small preference to the selected style.
                 if occasion != "Any Style":
 
                     selected_style = occasion.lower()
 
                     combined_style = (
-                        str(top[4]).lower() + " " +
-                        str(bottom[4]).lower()
+                        str(top[4]).lower()
+                        + " "
+                        + str(bottom[4]).lower()
                     )
 
                     if selected_style in combined_style:
@@ -471,73 +709,71 @@ elif page == "AI Outfit Suggestions":
                 })
 
         outfit_list.sort(
-            key=lambda outfit: outfit["score"],
+            key=lambda x: x["score"],
             reverse=True
         )
 
-        if not outfit_list:
+        st.success(
+            f"Found {len(outfit_list)} possible combinations!"
+        )
 
-            st.warning("No outfit combinations are available.")
+        for number, outfit in enumerate(outfit_list[:10], 1):
 
-        else:
+            top = outfit["top"]
 
-            st.success(
-                f"Found {len(outfit_list)} possible combinations!"
-            )
+            bottom = outfit["bottom"]
 
-            for number, outfit in enumerate(outfit_list[:10], 1):
+            jacket = best_matching_item(top, jackets)
 
-                top = outfit["top"]
-                bottom = outfit["bottom"]
+            shoe = best_matching_item(bottom, shoes)
 
-                # Find compatible optional jacket and shoes.
-                jacket = best_matching_item(top, jackets)
-                shoe = best_matching_item(bottom, shoes)
-
-                st.subheader(f"🌟 Outfit {number}")
-
-                st.caption(
-                    f"Matching score: {outfit['score']}"
-                )
-
-                items = [top, bottom]
-
-                if jacket:
-                    items.append(jacket)
-
-                if shoe:
-                    items.append(shoe)
-
-                cols = st.columns(len(items))
-
-                for i, item in enumerate(items):
-
-                    clothing_id, filename, category, colour, style, clothing_name = item
-
-                    path = os.path.join(FOLDER, filename)
-
-                    with cols[i]:
-
-                        if os.path.exists(path):
-                            st.image(
-                                path,
-                                use_container_width=True
-                            )
-
-                        st.write(clothing_name or category)
-                        st.caption(f"Colour: {colour}")
-                        st.caption(f"Style: {style}")
-
-                st.divider()
+            st.subheader(f"🌟 Outfit {number}")
 
             st.caption(
-                "Note: These are basic recommendations based on "
-                "the colour and style information saved for your clothes. "
-                "They are not professional fashion judgements."
+                f"Matching score: {outfit['score']}"
             )
 
+            items = [top, bottom]
 
-# ---------------- AI SEARCH ----------------
+            if jacket:
+                items.append(jacket)
+
+            if shoe:
+                items.append(shoe)
+
+            cols = st.columns(len(items))
+
+            for i, item in enumerate(items):
+
+                clothing_id, filename, category, colour, style, clothing_name = item
+
+                path = image_path(filename, user_id)
+
+                with cols[i]:
+
+                    if path:
+                        st.image(
+                            path,
+                            use_container_width=True
+                        )
+
+                    st.write(clothing_name or category)
+
+                    st.caption(f"Colour: {colour}")
+
+                    st.caption(f"Style: {style}")
+
+            st.divider()
+
+        st.caption(
+            "Recommendations use colour and style rules. "
+            "They are suggestions, not guaranteed fashion matches."
+        )
+
+
+# ==================================================
+# AI SEARCH
+# ==================================================
 
 elif page == "AI Search":
 
@@ -556,7 +792,7 @@ elif page == "AI Search":
 
         else:
 
-            clothes = get_clothes()
+            clothes = get_clothes(user_id)
 
             words = query.lower().split()
 
@@ -565,10 +801,10 @@ elif page == "AI Search":
             for item in clothes:
 
                 description = (
-                    str(item[2]) + " " +
-                    str(item[3]) + " " +
-                    str(item[4]) + " " +
-                    str(item[5])
+                    str(item[2]) + " "
+                    + str(item[3]) + " "
+                    + str(item[4]) + " "
+                    + str(item[5])
                 ).lower()
 
                 if all(word in description for word in words):
@@ -576,7 +812,9 @@ elif page == "AI Search":
 
             if results:
 
-                st.success(f"Found {len(results)} matching items.")
+                st.success(
+                    f"Found {len(results)} matching items."
+                )
 
                 cols = st.columns(3)
 
@@ -584,19 +822,22 @@ elif page == "AI Search":
 
                     clothing_id, filename, category, colour, style, clothing_name = item
 
-                    path = os.path.join(FOLDER, filename)
+                    path = image_path(filename, user_id)
 
                     with cols[i % 3]:
 
-                        if os.path.exists(path):
+                        if path:
                             st.image(
                                 path,
                                 use_container_width=True
                             )
 
                         st.subheader(clothing_name or category)
+
                         st.caption(f"Category: {category}")
+
                         st.caption(f"Colour: {colour}")
+
                         st.caption(f"Style: {style}")
 
             else:
